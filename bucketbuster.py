@@ -5,7 +5,7 @@ Cloud Object Storage Certificate Exposure Scanner
 
 Supports:
   Russia/CIS : Yandex Cloud, VK Cloud, Selectel, SberCloud
-  China      : Alibaba OSS, Tencent COS, Huawei OBS, Baidu BOS
+    China      : Alibaba OSS, Tencent COS, Huawei OBS, Baidu BOS, China Mobile EOS
 
 FOR AUTHORIZED SECURITY TESTING / BUG BOUNTY / OWN INFRASTRUCTURE ONLY.
 
@@ -15,7 +15,8 @@ This tool:
   - Expands dotted names / FQDNs into subdomain bucket candidates (--recursive)
   - Recursively queues hostname-like prefixes found in public listings
   - Reports presence of certificate-related files (.pfx, .p12, CryptoPro, ЭЦП, etc.)
-  - Optionally downloads publicly accessible objects (HTTP GET only, no credentials)
+    - Offers read-only storage commands with provider-specific optional credentials
+    - Reports authenticated listings separately; scan downloads remain anonymous
   - Private-key containers (.pfx / .p12 / .key) are blocked unless --allow-private-keys
 
 Unauthorized scanning or downloading from third-party buckets may be illegal.
@@ -27,17 +28,20 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import ipaddress
 import json
+import math
 import os
 import random
 import re
 import socket
 import sys
 import time
-from dataclasses import asdict, dataclass, field
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import parse_qsl, quote, urljoin, urlparse
 
 import idna
 import requests
@@ -52,6 +56,518 @@ _ASCII_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", re.I)
 # Extensions that typically contain private key material — blocked unless opted in
 PRIVATE_KEY_EXTENSIONS = {".pfx", ".p12", ".key", ".p8", ".pem"}  # .pem often has keys
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024  # 25 MiB safety limit per object
+
+# ---------------------------------------------------------------------------
+# Provider configuration and read-only object-storage clients
+# ---------------------------------------------------------------------------
+
+PROVIDER_NAMES = ("yandex", "vk", "selectel", "sber", "aliyun", "tencent", "huawei", "baidu", "cmecloud")
+CME_REGIONS = (
+    "beijing-1", "beijing-2", "beijing-4", "huhehaote-1", "tianjin-1",
+    "shanghai-1", "ningbo-1", "wuxi-1", "hangzhou-1", "zhengzhou-1",
+    "hunan-1", "zhuzhou-1", "guangzhou-1", "dongguan-1", "chengdu-1",
+    "chongqing-1", "guiyang-1", "xian-1", "yunnan", "yunnan-2",
+    "jilin-1", "hubei-1", "jiangxi-1", "gansu-1", "shanxi-1",
+    "liaoning-1", "hebei-1", "fujian-1", "guangxi-1", "anhui-1",
+)
+DEFAULT_REGIONS = {
+    "yandex": "ru-central1", "vk": "ru-msk", "selectel": "ru-1",
+    "sber": "ru-moscow-1", "aliyun": "cn-hangzhou", "tencent": "ap-guangzhou",
+    "huawei": "cn-north-4", "baidu": "bj", "cmecloud": "beijing-1",
+}
+ALL_REGIONS = {
+    "yandex": ("ru-central1",),
+    "vk": ("ru-msk",),
+    "selectel": ("ru-1", "ru-2", "ru-3", "ru-7", "ru-9"),
+    "sber": ("ru-moscow-1",),
+    "aliyun": (
+        "cn-hangzhou", "cn-shanghai", "cn-qingdao", "cn-beijing", "cn-zhangjiakou",
+        "cn-huhehaote", "cn-wulanchabu", "cn-shenzhen", "cn-heyuan", "cn-guangzhou",
+        "cn-chengdu", "cn-hongkong",
+    ),
+    "tencent": (
+        "ap-beijing", "ap-nanjing", "ap-shanghai", "ap-guangzhou", "ap-chengdu",
+        "ap-chongqing", "ap-hongkong", "ap-singapore",
+    ),
+    "huawei": (
+        "cn-north-1", "cn-north-4", "cn-north-9", "cn-east-2", "cn-east-3",
+        "cn-south-1", "cn-southwest-2",
+    ),
+    "baidu": ("bj", "gz", "su", "bd", "fsh", "hkg", "fwh"),
+    "cmecloud": CME_REGIONS,
+}
+HOST_SUFFIXES = {
+    "yandex": ("storage.yandexcloud.net",),
+    "vk": ("hb.ru-msk.vkcloud-storage.ru", "hb.vkcloud-storage.ru"),
+    "selectel": ("storage.selcloud.ru",),
+    "sber": ("hc.sbercloud.ru", "s3.cloud.ru"),
+    "aliyun": ("aliyuncs.com",), "tencent": ("myqcloud.com",),
+    "huawei": ("myhuaweicloud.com",), "baidu": ("bcebos.com",),
+    "cmecloud": ("cmecloud.cn",),
+}
+API_HOST_PATTERNS = {
+    "yandex": r"storage\.yandexcloud\.net",
+    "vk": r"hb(?:\.[a-z0-9-]+)?\.vkcloud-storage\.ru",
+    "selectel": r"s3\.[a-z0-9-]+\.storage\.selcloud\.ru",
+    "sber": r"(?:obs\.[a-z0-9-]+\.hc\.sbercloud\.ru|s3\.cloud\.ru)",
+    "aliyun": r"oss-[a-z0-9-]+\.aliyuncs\.com",
+    "tencent": r"cos\.[a-z0-9-]+\.myqcloud\.com",
+    "huawei": r"obs\.[a-z0-9-]+\.myhuaweicloud\.com",
+    "baidu": r"(?:s3\.)?[a-z0-9-]+\.bcebos\.com",
+    "cmecloud": r"(?:eos-[a-z0-9-]+|eos\.ecso\.[a-z0-9-]+)\.cmecloud\.cn",
+}
+
+
+class CloudError(Exception):
+    """A safe error without SDK request dumps or credentials."""
+
+    def __init__(self, message, status="error"):
+        super().__init__(message)
+        self.status = str(status)
+
+
+@dataclass(frozen=True, repr=False)
+class ProviderConfig:
+    provider: str
+    access_key_id: str = ""
+    access_key_secret: str = ""
+    session_token: str = ""
+    endpoint: str = ""
+    region: str = ""
+    path_style: bool = False
+    timeout: float = 30
+    delay: float = 0.12
+
+    @property
+    def authenticated(self):
+        return bool(self.access_key_id and self.access_key_secret)
+
+    def __post_init__(self):
+        if self.provider not in PROVIDER_NAMES:
+            raise CloudError("Unknown provider")
+        if bool(self.access_key_id) != bool(self.access_key_secret):
+            raise CloudError(f"{self.provider}: access key ID and secret must be supplied together")
+        if self.session_token and not self.authenticated:
+            raise CloudError(f"{self.provider}: a session token requires an access key pair")
+        if not math.isfinite(self.timeout) or not math.isfinite(self.delay) or self.timeout <= 0 or self.delay < 0:
+            raise CloudError("Timeout must be positive and delay must be nonnegative")
+        if self.region and not re.fullmatch(r"[a-z0-9-]+", self.region):
+            raise CloudError("Invalid region")
+        if self.endpoint:
+            validate_endpoint(self.provider, self.endpoint)
+
+
+def config_from_args(args, provider, scoped=False):
+    prefix = provider + "_" if scoped else ""
+    values = {}
+    for field in ("access_key_id", "access_key_secret", "session_token", "endpoint", "region"):
+        explicit = getattr(args, prefix + field, None)
+        environment = os.environ.get(f"BUCKETBUSTER_{provider.upper()}_{field.upper()}", "")
+        if provider == "cmecloud" and not environment:
+            environment = os.environ.get(f"EOS_{field.upper()}", "")
+        values[field] = explicit if explicit is not None else environment
+    return ProviderConfig(
+        provider=provider, **values,
+        path_style=getattr(args, "path_style", False),
+        timeout=getattr(args, "timeout", 30), delay=getattr(args, "delay", 0.12),
+    )
+
+
+def validate_endpoint(provider, endpoint):
+    try:
+        parsed = urlparse(endpoint if "://" in endpoint else "https://" + endpoint)
+        host = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        raise CloudError("Invalid endpoint hostname or port") from None
+    if (parsed.scheme != "https" or parsed.username or parsed.password or parsed.query
+            or parsed.fragment or parsed.path not in ("", "/") or port not in (None, 443)):
+        raise CloudError("Endpoint must be an HTTPS service hostname without a path or credentials")
+    if not any(host == suffix or host.endswith("." + suffix) for suffix in HOST_SUFFIXES[provider]):
+        raise CloudError(f"Endpoint does not belong to {provider}")
+    if not re.fullmatch(r"[a-z0-9.-]+", host) or ".." in host:
+        raise CloudError("Invalid endpoint hostname")
+    if not re.fullmatch(API_HOST_PATTERNS[provider], host):
+        raise CloudError("Endpoint must name a storage API service, not a bucket, website or custom domain")
+    return "https://" + host
+
+
+def endpoint_for(config):
+    region = config.region or DEFAULT_REGIONS[config.provider]
+    if config.endpoint:
+        return validate_endpoint(config.provider, config.endpoint)
+    hosts = {
+        "yandex": "storage.yandexcloud.net",
+        "vk": f"hb.{region}.vkcloud-storage.ru",
+        "selectel": f"s3.{region}.storage.selcloud.ru",
+        "sber": f"obs.{region}.hc.sbercloud.ru",
+        "aliyun": f"oss-{region}.aliyuncs.com",
+        "tencent": f"cos.{region}.myqcloud.com",
+        "huawei": f"obs.{region}.myhuaweicloud.com",
+        "baidu": f"{region}.bcebos.com",
+        "cmecloud": f"eos-{region}.cmecloud.cn",
+    }
+    return validate_endpoint(config.provider, hosts[config.provider])
+
+
+def region_for(config):
+    if config.region:
+        return config.region
+    host = urlparse(endpoint_for(config)).hostname
+    if config.provider == "cmecloud":
+        labels = host.split(".")
+        if labels[:2] == ["eos", "ecso"]:
+            return labels[2]
+        return host.split(".")[0].removeprefix("eos-")
+    if config.provider == "aliyun":
+        return host.split(".")[0].removeprefix("oss-")
+    if config.provider in ("huawei", "tencent", "selectel"):
+        return host.split(".")[1]
+    if config.provider == "sber" and host.startswith("obs."):
+        return host.split(".")[1]
+    if config.provider == "baidu":
+        return host.split(".")[1 if host.startswith("s3.") else 0]
+    return DEFAULT_REGIONS[config.provider]
+
+
+def protocol_for(config):
+    host = urlparse(endpoint_for(config)).hostname
+    if config.provider == "sber":
+        return "obs" if host.startswith("obs.") else "s3"
+    if config.provider == "baidu":
+        return "s3" if host.startswith("s3.") else "bos"
+    return {"aliyun": "oss", "tencent": "cos", "huawei": "obs"}.get(config.provider, "s3")
+
+
+class GuardedSession(requests.Session):
+    def request(self, method, url, **kwargs):
+        kwargs["allow_redirects"] = False
+        kwargs["verify"] = True
+        return super().request(method, url, **kwargs)
+
+
+def truth(value):
+    return value is True or str(value).lower() == "true"
+
+
+def list_value(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def page(objects, prefixes, truncated, marker):
+    return {"objects": objects, "common_prefixes": prefixes,
+            "is_truncated": truth(truncated), "next_marker": marker or "",
+            "key_count": len(objects)}
+
+
+class CloudClient:
+    """Normalize the providers' read-only APIs, without implicit credentials."""
+
+    def __init__(self, config):
+        self.config = config
+        self.endpoint = endpoint_for(config)
+        self.region = region_for(config)
+        self.protocol = protocol_for(config)
+        self.session = GuardedSession()
+        self.session.trust_env = False
+        self.native = None
+        self.auth = None
+        try:
+            self._initialize()
+        except CloudError:
+            self.close()
+            raise
+        except ImportError:
+            self.close()
+            raise CloudError("Provider SDK missing; install requirements.txt") from None
+        except Exception:
+            self.close()
+            raise CloudError(f"{config.provider}: could not initialize provider client") from None
+
+    def _initialize(self):
+        config = self.config
+        if self.protocol == "s3":
+            import boto3
+            from botocore import UNSIGNED
+            from botocore.config import Config
+            options = Config(
+                signature_version="s3v4" if config.authenticated else UNSIGNED,
+                s3={"addressing_style": "path" if config.path_style else "virtual"},
+                connect_timeout=config.timeout, read_timeout=config.timeout,
+                retries={"total_max_attempts": 1},
+            )
+            self.native = boto3.client(
+                "s3", endpoint_url=self.endpoint, region_name=self.region,
+                aws_access_key_id=config.access_key_id or "anonymous",
+                aws_secret_access_key=config.access_key_secret or "anonymous",
+                aws_session_token=config.session_token or None,
+                config=options,
+            )
+            self.native.meta.events.register("before-send.s3", self._check_s3_request)
+            self.native.meta.events.unregister("needs-retry.s3", unique_id="s3-region-redirector")
+        elif self.protocol == "oss":
+            import oss2
+            from oss2.credentials import StaticCredentialsProvider
+            self.auth = (oss2.ProviderAuthV4(StaticCredentialsProvider(
+                config.access_key_id, config.access_key_secret, config.session_token))
+                if config.authenticated else oss2.AnonymousAuth())
+        elif self.protocol == "cos":
+            from qcloud_cos import CosConfig, CosS3Client
+            if config.path_style:
+                raise CloudError("COS supports virtual-hosted addressing only")
+            self.native = CosS3Client(CosConfig(
+                Region=self.region, SecretId=config.access_key_id, SecretKey=config.access_key_secret,
+                Token=config.session_token or None, Anonymous=not config.authenticated,
+                Scheme="https", Endpoint=urlparse(self.endpoint).hostname,
+                Timeout=config.timeout, AllowRedirects=False, VerifySSL=True,
+                AutoSwitchDomainOnRetry=False,
+            ), retry=0, session=self.session)
+        elif self.protocol == "obs":
+            from obs import ObsClient
+            self.native = ObsClient(
+                access_key_id=config.access_key_id, secret_access_key=config.access_key_secret,
+                security_token=config.session_token or None, server=self.endpoint,
+                signature="obs", region=self.region, path_style=config.path_style,
+                ssl_verify=True, timeout=config.timeout, max_retry_count=0,
+                max_redirect_count=0, is_signature_negotiation=False,
+                security_provider_policy=None, trust_env=False,
+            )
+        else:
+            from baidubce.auth.bce_credentials import BceCredentials
+            self.auth = BceCredentials(config.access_key_id, config.access_key_secret)
+
+    def _check_s3_request(self, request, **kwargs):
+        host = urlparse(request.url).hostname or ""
+        endpoint_host = urlparse(self.endpoint).hostname
+        if urlparse(request.url).scheme != "https" or not (
+                host == endpoint_host or host.endswith("." + endpoint_host)):
+            raise CloudError("Refusing a redirect outside the selected storage endpoint")
+
+    def close(self):
+        if self.native is not None and callable(getattr(self.native, "close", None)):
+            self.native.close()
+        self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def _call(self, function, *args, **kwargs):
+        time.sleep(self.config.delay)
+        try:
+            return function(*args, **kwargs)
+        except CloudError:
+            raise
+        except Exception as exc:
+            status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
+            if callable(getattr(exc, "get_status_code", None)):
+                status = exc.get_status_code()
+            try:
+                status = int(status) if status is not None else None
+            except (ValueError, TypeError):
+                status = None
+            response = getattr(exc, "response", None)
+            if isinstance(response, dict):
+                status = response.get("ResponseMetadata", {}).get("HTTPStatusCode", status)
+            reason = {401: "unauthorized", 403: "access denied", 404: "not found",
+                      301: "region redirect; supply the correct endpoint", 400: "invalid request or signing region"}.get(status, "request failed")
+            raise CloudError(f"{self.config.provider}: {reason}", status or "error") from None
+
+    def _require_auth(self):
+        if not self.config.authenticated:
+            raise CloudError("This command requires an access key ID and secret")
+
+    def _bucket(self, bucket):
+        if not bucket or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,251}[a-z0-9]", bucket) or ".." in bucket:
+            raise CloudError("Invalid bucket name")
+        if self.protocol == "cos" and not re.fullmatch(r"[a-z0-9-]+-[0-9]+", bucket):
+            raise CloudError("COS bucket names must include the numeric APPID suffix")
+        return bucket
+
+    def bucket_url(self, bucket):
+        self._bucket(bucket)
+        if self.config.path_style:
+            return self.endpoint + "/" + bucket + "/"
+        return "https://" + bucket + "." + urlparse(self.endpoint).hostname + "/"
+
+    def _oss(self, bucket=None):
+        import oss2
+        session = oss2.Session()
+        session.session = self.session
+        options = dict(session=session, connect_timeout=self.config.timeout,
+                       region=self.region, is_path_style=self.config.path_style)
+        if bucket:
+            return oss2.Bucket(self.auth, self.endpoint, self._bucket(bucket), **options)
+        return oss2.Service(self.auth, self.endpoint, **options)
+
+    def _obs_body(self, response):
+        if response.status >= 300:
+            raise CloudError(f"{self.config.provider}: HTTP {response.status}; check credentials and endpoint", response.status)
+        return response.body
+
+    def _bos_url(self, bucket=None, key=None):
+        base = self.bucket_url(bucket) if bucket else self.endpoint + "/"
+        return base + quote(key, safe="/~") if key is not None else base
+
+    def _bos_request(self, method, bucket=None, key=None, params=None, stream=False):
+        from baidubce.auth import bce_v1_signer
+        url = self._bos_url(bucket, key)
+        prepared = self.session.prepare_request(requests.Request(method, url, params=params))
+        parsed = urlparse(prepared.url)
+        headers = {b"host": parsed.netloc.encode()}
+        if self.config.session_token:
+            headers[b"x-bce-security-token"] = self.config.session_token.encode()
+        if self.config.authenticated:
+            signature = bce_v1_signer.sign(
+                self.auth, method.encode(), parsed.path.encode(), headers,
+                dict((name.encode(), value.encode()) for name, value in parse_qsl(parsed.query)),
+            )
+            prepared.headers["Authorization"] = signature.decode()
+        prepared.headers.update({name.decode(): value.decode() for name, value in headers.items()})
+        response = self.session.send(prepared, timeout=self.config.timeout, stream=stream,
+                                     allow_redirects=False, verify=True)
+        if response.status_code >= 300:
+            status = response.status_code
+            response.close()
+            raise CloudError(f"baidu: HTTP {status}; check credentials and endpoint", status)
+        return response
+
+    def list_buckets(self):
+        self._require_auth()
+        if self.protocol == "s3":
+            result = self._call(self.native.list_buckets)
+            return [{"name": item["Name"]} for item in result.get("Buckets", [])]
+        if self.protocol == "oss":
+            items, marker = [], ""
+            while True:
+                result = self._call(self._oss().list_buckets, marker=marker, max_keys=1000)
+                items.extend({"name": item.name, "location": item.location} for item in result.buckets)
+                if not result.is_truncated:
+                    return items
+                if not result.next_marker or result.next_marker == marker:
+                    raise CloudError("Bucket pagination did not advance")
+                marker = result.next_marker
+        if self.protocol == "cos":
+            result = self._call(self.native.list_buckets)
+            container = result.get("Buckets") or {}
+            return [{"name": item["Name"]} for item in list_value(container.get("Bucket"))]
+        if self.protocol == "obs":
+            result = self._obs_body(self._call(self.native.listBuckets))
+            return [{"name": item.name, "location": item.location} for item in result.buckets]
+        with self._call(self._bos_request, "GET") as response:
+            return response.json().get("buckets", [])
+
+    def list_objects(self, bucket, prefix="", marker="", max_keys=1000, delimiter=""):
+        self._bucket(bucket)
+        if not 1 <= max_keys <= 1000:
+            raise CloudError("max-keys must be between 1 and 1000")
+        if self.protocol == "s3":
+            options = dict(Bucket=bucket, Prefix=prefix, MaxKeys=max_keys, Delimiter=delimiter)
+            if marker:
+                options["ContinuationToken"] = marker
+            result = self._call(self.native.list_objects_v2, **options)
+            return page([{"key": item["Key"], "size": item["Size"]} for item in result.get("Contents", [])],
+                        [item["Prefix"] for item in result.get("CommonPrefixes", [])],
+                        result.get("IsTruncated", False), result.get("NextContinuationToken"))
+        if self.protocol == "oss":
+            result = self._call(self._oss(bucket).list_objects, prefix=prefix, marker=marker,
+                                max_keys=max_keys, delimiter=delimiter)
+            return page([{"key": item.key, "size": item.size} for item in result.object_list],
+                        result.prefix_list, result.is_truncated, result.next_marker)
+        if self.protocol == "cos":
+            result = self._call(self.native.list_objects, Bucket=bucket, Prefix=prefix,
+                                Marker=marker, MaxKeys=max_keys, Delimiter=delimiter)
+            return page([{"key": item["Key"], "size": int(item["Size"])} for item in list_value(result.get("Contents"))],
+                        [item["Prefix"] for item in list_value(result.get("CommonPrefixes"))],
+                        result.get("IsTruncated", False), result.get("NextMarker"))
+        if self.protocol == "obs":
+            result = self._obs_body(self._call(self.native.listObjects, bucket, prefix=prefix,
+                                              marker=marker, max_keys=max_keys, delimiter=delimiter))
+            return page([{"key": item.key, "size": item.size} for item in result.contents],
+                        [item.prefix for item in result.commonPrefixs], result.is_truncated, result.next_marker)
+        params = {"prefix": prefix, "marker": marker, "maxKeys": max_keys, "delimiter": delimiter}
+        with self._call(self._bos_request, "GET", bucket, params=params) as response:
+            result = response.json()
+        return page(result.get("contents", []), [item["prefix"] for item in result.get("commonPrefixes", [])],
+                    result.get("isTruncated", False), result.get("nextMarker"))
+
+    def iter_pages(self, bucket, prefix="", max_keys=1000, delimiter=""):
+        marker, seen = "", set()
+        while True:
+            result = self.list_objects(bucket, prefix, marker, max_keys, delimiter)
+            yield result
+            if not result["is_truncated"]:
+                return
+            marker = result["next_marker"]
+            if not marker or marker in seen:
+                raise CloudError("Object pagination did not advance")
+            seen.add(marker)
+
+    def get_object(self, bucket, key):
+        self._bucket(bucket)
+        if self.protocol == "s3":
+            result = self._call(self.native.get_object, Bucket=bucket, Key=key)
+            return result["Body"], result.get("ContentLength")
+        if self.protocol == "oss":
+            result = self._call(self._oss(bucket).get_object, key)
+            return result, result.content_length
+        if self.protocol == "cos":
+            result = self._call(self.native.get_object, Bucket=bucket, Key=key, KeySimplifyCheck=False)
+            response = result["Body"].get_raw_stream()
+            return response, int(result["Content-Length"]) if "Content-Length" in result else None
+        if self.protocol == "obs":
+            result = self._obs_body(self._call(self.native.getObject, bucket, key, loadStreamInMemory=False))
+            return result.response, result.contentLength
+        response = self._call(self._bos_request, "GET", bucket, key, stream=True)
+        response.raw.decode_content = False
+        return response, int(response.headers["Content-Length"]) if "Content-Length" in response.headers else None
+
+    def head_object(self, bucket, key):
+        self._bucket(bucket)
+        if self.protocol == "s3":
+            result = self._call(self.native.head_object, Bucket=bucket, Key=key)
+            return {"size": result.get("ContentLength"), "etag": result.get("ETag"),
+                    "content_type": result.get("ContentType")}
+        if self.protocol == "oss":
+            result = self._call(self._oss(bucket).head_object, key)
+            return {"size": result.content_length, "etag": result.etag}
+        if self.protocol == "cos":
+            result = self._call(self.native.head_object, Bucket=bucket, Key=key)
+            return {"size": result.get("Content-Length"), "etag": result.get("ETag")}
+        if self.protocol == "obs":
+            result = self._obs_body(self._call(self.native.getObjectMetadata, bucket, key))
+            return {"size": result.contentLength, "etag": result.etag}
+        with self._call(self._bos_request, "HEAD", bucket, key) as response:
+            return {"size": response.headers.get("Content-Length"), "etag": response.headers.get("ETag")}
+
+    def presign(self, bucket, key, expires=3600):
+        self._require_auth()
+        self._bucket(bucket)
+        if not 1 <= expires <= 604800:
+            raise CloudError("expires must be between 1 and 604800 seconds")
+        if self.protocol == "s3":
+            return self._call(self.native.generate_presigned_url, "get_object",
+                              Params={"Bucket": bucket, "Key": key}, ExpiresIn=expires)
+        if self.protocol == "oss":
+            return self._call(self._oss(bucket).sign_url, "GET", key, expires, slash_safe=True)
+        if self.protocol == "cos":
+            return self._call(self.native.get_presigned_url, Bucket=bucket, Key=key, Method="GET", Expired=expires)
+        if self.protocol == "obs":
+            return self._call(self.native.createSignedUrl, "GET", bucketName=bucket,
+                              objectKey=key, expires=expires).signedUrl
+        from baidubce.bce_client_configuration import BceClientConfiguration
+        from baidubce.services.bos.bos_client import BosClient
+        native = BosClient(BceClientConfiguration(
+            credentials=self.auth, endpoint=self.endpoint, security_token=self.config.session_token or None,
+            path_style_enable=self.config.path_style,
+        ))
+        result = self._call(native.generate_pre_signed_url, bucket, key,
+                            expiration_in_seconds=expires, protocol="https")
+        return result.decode() if isinstance(result, bytes) else result
 
 # ---------------------------------------------------------------------------
 # Provider endpoint templates
@@ -141,6 +657,15 @@ PROVIDERS: Dict[str, List[str]] = {
         "https://{bucket}.s3.bj.bcebos.com/",
     ],
 }
+
+PROVIDERS["cmecloud"] = [
+    template
+    for region in CME_REGIONS
+    for template in (
+        f"https://{{bucket}}.eos-{region}.cmecloud.cn/",
+        f"https://eos-{region}.cmecloud.cn/{{bucket}}/",
+    )
+]
 
 # Certificate-related indicators
 CERT_EXTENSIONS = {
@@ -252,6 +777,8 @@ class Finding:
     notes: str = ""
     listing_snippet: Optional[str] = None
     downloaded: List[str] = field(default_factory=list)  # local paths
+    access_mode: str = "anonymous"
+    publicly_listable: bool = False
 
 
 def is_cert_related(name: str) -> bool:
@@ -449,6 +976,18 @@ def extract_bucket_from_input(raw: str) -> Optional[str]:
             host = raw
         host = host.lower()
 
+    if host.endswith(".cmecloud.cn"):
+        labels = host.split(".")
+        if len(labels) >= 6 and labels[-5:-3] == ["eos", "ecso"]:
+            return ".".join(labels[:-5])
+        if len(labels) == 5 and labels[:2] == ["eos", "ecso"] and path:
+            return path.lstrip("/").split("/", 1)[0]
+        if len(labels) > 3 and labels[-3].startswith("eos-"):
+            return ".".join(labels[:-3])
+        if len(labels) == 3 and labels[0].startswith("eos-") and path:
+            return path.lstrip("/").split("/", 1)[0]
+        return None
+
     if host:
         for suffix in _HOST_SUFFIXES:
             if host.endswith(suffix):
@@ -576,8 +1115,61 @@ def extract_files_from_listing(content: str) -> List[str]:
     return sorted(f for f in files if f and not f.endswith("/"))
 
 
+DNS_RESOLVER = None  # dns.resolver.Resolver when --resolvers is set, else system resolver
+
+
+def load_resolvers(spec: str) -> List[str]:
+    """
+    --resolvers accepts a comma-separated list of IPs (8.8.8.8,9.9.9.9) or a
+    file path with one resolver per line (# comments ok).
+    """
+    spec = (spec or "").strip()
+    path = Path(spec)
+    if path.is_file():
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            items = [p.strip() for line in fh for p in line.split("#", 1)[0].split(",")]
+    else:
+        items = [p.strip() for p in spec.split(",")]
+    resolvers: List[str] = []
+    for item in items:
+        if not item:
+            continue
+        try:
+            ip = str(ipaddress.ip_address(item))
+        except ValueError:
+            raise SystemExit(f"[!] --resolvers: not an IP address or file: {item}")
+        if ip not in resolvers:
+            resolvers.append(ip)
+    if not resolvers:
+        raise SystemExit("[!] --resolvers: no resolvers given")
+    return resolvers
+
+
+def configure_resolvers(resolvers: List[str], timeout: float) -> None:
+    global DNS_RESOLVER
+    try:
+        import dns.resolver
+    except ImportError:
+        raise SystemExit("[!] --resolvers requires dnspython (pip install -r requirements.txt)")
+    resolver = dns.resolver.Resolver(configure=False)
+    resolver.nameservers = resolvers
+    resolver.timeout = timeout
+    resolver.lifetime = timeout * 2
+    DNS_RESOLVER = resolver
+
+
 def dns_resolves(hostname: str) -> bool:
     """Passive DNS check – returns True if the hostname resolves to any address."""
+    if DNS_RESOLVER is not None:
+        import dns.exception
+        import dns.resolver
+        for rtype in ("A", "AAAA"):
+            try:
+                DNS_RESOLVER.resolve(hostname, rtype)
+                return True
+            except dns.exception.DNSException:
+                continue
+        return False
     try:
         socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
         return True
@@ -633,26 +1225,20 @@ def download_public_object(
                 except ValueError:
                     pass
 
-            local_path.parent.mkdir(parents=True, exist_ok=True)
             written = 0
-            with open(local_path, "wb") as out:
+            with open_download_file(local_path) as out:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if not chunk:
                         continue
                     written += len(chunk)
                     if written > MAX_DOWNLOAD_BYTES:
-                        out.close()
-                        local_path.unlink(missing_ok=True)
-                        vprint(f"      [skip] exceeded size limit while downloading: {object_key}")
-                        return None
+                        raise CloudError("Object exceeded the download size limit")
                     out.write(chunk)
-
-            if written == 0:
-                local_path.unlink(missing_ok=True)
-                return None
+                if written == 0:
+                    raise CloudError("Empty object was not saved")
 
             return str(local_path)
-    except (requests.RequestException, OSError, LocationParseError, ValueError) as exc:
+    except (requests.RequestException, OSError, LocationParseError, ValueError, CloudError) as exc:
         vprint(f"      [!] download failed for {object_key}: {exc}")
         return None
 
@@ -674,8 +1260,11 @@ def check_single_url(
     if not hostname or not is_valid_hostname(hostname):
         return None
 
+    # Only check DNS when the bucket is part of the FQDN (virtual-hosted style).
+    # Path-style URLs (https://endpoint/{bucket}/) share the endpoint's DNS
+    # record, so a lookup says nothing about the bucket.
     dns_ok = False
-    if do_dns:
+    if do_dns and hostname.startswith(bucket + "."):
         dns_ok = dns_resolves(hostname)
         if not dns_ok:
             return None
@@ -726,9 +1315,10 @@ def check_single_url(
                 is_listable=is_listable,
                 cert_files=cert_files,
                 all_files=all_files,
-                dns_resolved=dns_ok if do_dns else False,
+                dns_resolved=dns_ok,
                 notes=notes,
                 listing_snippet=content[:500] if is_listable else None,
+                publicly_listable=is_listable,
             )
     except (requests.RequestException, LocationParseError, ValueError):
         # LocationParseError = empty/invalid DNS label (the original crash)
@@ -740,6 +1330,7 @@ def check_bucket(
     bucket: str,
     providers: List[str],
     do_dns: bool,
+    configs: Optional[Dict[str, ProviderConfig]] = None,
 ) -> List[Finding]:
     """Check one bucket name across selected providers."""
     clean = sanitize_bucket_name(bucket)
@@ -747,11 +1338,17 @@ def check_bucket(
         return []
 
     session = requests.Session()
+    session.trust_env = False
     session.headers.update({"User-Agent": ACTIVE_UA})
 
     results: List[Finding] = []
     for provider in providers:
+        config = (configs or {}).get(provider)
         templates = PROVIDERS.get(provider, [])
+        if config and (config.endpoint or config.region):
+            endpoint = endpoint_for(config)
+            host = urlparse(endpoint).hostname
+            templates = [f"https://{{bucket}}.{host}/", f"{endpoint}/{{bucket}}/"]
         for tmpl in templates:
             url = tmpl.format(bucket=clean)
             # Extra safety: refuse to even attempt a malformed URL
@@ -764,7 +1361,46 @@ def check_bucket(
                 # stop probing other templates for the same provider
                 if finding.is_listable or finding.cert_files:
                     break
+        if config and config.authenticated:
+            results.extend(check_authenticated_bucket(clean, provider, config, templates, do_dns))
+    session.close()
     return results
+
+
+def check_authenticated_bucket(bucket, provider, config, templates, do_dns):
+    findings = []
+    seen = set()
+    for template in templates:
+        host = urlparse(template.format(bucket=bucket)).hostname or ""
+        if host.startswith(bucket + "."):
+            host = host[len(bucket) + 1:]
+        if host in seen or "website." in host or host == "selstorage.ru" or host.endswith(".selstorage.ru"):
+            continue
+        seen.add(host)
+        endpoint = "https://" + host
+        if do_dns and not dns_resolves(host):
+            continue
+        try:
+            candidate = replace(config, endpoint=endpoint)
+            with CloudClient(candidate) as client:
+                result = client.list_objects(bucket)
+                files = [item["key"] for item in result["objects"]]
+                findings.append(Finding(
+                    provider=provider, bucket=bucket, url=client.bucket_url(bucket),
+                    status="200", is_listable=True, all_files=files,
+                    cert_files=[key for key in files if is_cert_related(key)],
+                    dns_resolved=do_dns, access_mode="authenticated",
+                    notes=f"Authenticated listing ({len(files)} objects on this page; truncated={result['is_truncated']})",
+                ))
+                break
+        except CloudError as exc:
+            if exc.status != "404":
+                findings.append(Finding(
+                    provider=provider, bucket=bucket, url=endpoint + "/" + bucket + "/",
+                    status=exc.status, is_listable=False, access_mode="authenticated",
+                    notes=str(exc), dns_resolved=do_dns,
+                ))
+    return findings
 
 
 def load_prefix_list(spec: str) -> List[str]:
@@ -977,8 +1613,22 @@ def names_from_listing(finding: Finding) -> List[str]:
     return found
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
+def add_storage_options(parser):
+    parser.add_argument("--provider", choices=PROVIDER_NAMES, default=argparse.SUPPRESS)
+    for name in ("access-key-id", "access-key-secret", "session-token", "endpoint", "region"):
+        parser.add_argument("--" + name, default=argparse.SUPPRESS)
+    parser.add_argument("--bucket", default=argparse.SUPPRESS)
+    parser.add_argument("--path-style", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--delay", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--allow-private-keys", action="store_true", default=argparse.SUPPRESS)
+
+
+def build_parser():
+    root = argparse.ArgumentParser(description="BucketBuster: authorized exposure scans and read-only cloud storage")
+    add_storage_options(root)
+    commands = root.add_subparsers(dest="command", required=True)
+    parser = commands.add_parser("scan",
         description="Cloud Object Storage Certificate Exposure Scanner (Authorized Use Only)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -995,6 +1645,8 @@ Examples:
   %(prog)s -w buckets.txt --providers china
   %(prog)s -w buckets.txt --providers aliyun,tencent
   %(prog)s -w buckets.txt --dns --providers all -o findings.json --csv findings.csv
+  %(prog)s -w buckets.txt --dns --resolvers 8.8.8.8,9.9.9.9
+  %(prog)s -w buckets.txt --dns --resolvers resolvers.txt
   %(prog)s -w buckets.txt --download --download-dir ./out
   %(prog)s -w buckets.txt --download --download-ext .pfx,.p12,.cer
   %(prog)s -w buckets.txt --download --download-name cryptopro,*keystore*,эцп
@@ -1015,7 +1667,7 @@ Examples:
     parser.add_argument(
         "--providers",
         default="yandex,vk",
-        help="Comma-separated: yandex,vk,selectel,sber,aliyun,tencent,huawei,baidu "
+        help="Comma-separated: yandex,vk,selectel,sber,aliyun,tencent,huawei,baidu,cmecloud "
              "or 'all' / 'china' / 'russia' (default: yandex,vk)",
     )
     parser.add_argument(
@@ -1023,10 +1675,16 @@ Examples:
         action="store_true",
         help="Enable passive DNS pre-check (skip hostnames that do not resolve)",
     )
+    parser.add_argument(
+        "--resolvers",
+        default="",
+        help="DNS resolvers for --dns: comma-separated IPs (8.8.8.8,9.9.9.9) or a "
+             "file with one IP per line. Default: system resolver.",
+    )
     parser.add_argument("-o", "--output", help="Write JSON report")
     parser.add_argument("--csv", help="Write CSV report")
     parser.add_argument("-t", "--threads", type=int, default=DEFAULT_WORKERS)
-    parser.add_argument("--delay", type=float, default=0.12,
+    parser.add_argument("--delay", type=float, default=argparse.SUPPRESS,
                         help="Delay between HTTP requests (seconds)")
     parser.add_argument(
         "--useragent",
@@ -1078,6 +1736,7 @@ Examples:
     parser.add_argument(
         "--allow-private-keys",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Allow download of private-key containers (.pfx, .p12, .key, .pem). "
              "OFF by default. Only use on assets you own or are authorized to test.",
     )
@@ -1106,11 +1765,43 @@ Examples:
         default=200,
         help="Cap on extra names queued from listings when --recursive (default: 200).",
     )
-    args = parser.parse_args()
+    parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--path-style", action="store_true", default=argparse.SUPPRESS)
+    for provider in PROVIDER_NAMES:
+        for option in ("access-key-id", "access-key-secret", "session-token", "region", "endpoint"):
+            parser.add_argument(f"--{provider}-{option}")
+
+    for name in ("list-buckets", "list-objects", "list-objects-all", "download-bucket",
+                 "get-object", "head-object", "presign"):
+        command = commands.add_parser(name)
+        add_storage_options(command)
+        if name == "list-objects":
+            command.add_argument("--key", default="", help="Object key prefix")
+            command.add_argument("--marker", default="", help="Opaque continuation marker from previous page")
+        if name in ("list-objects-all", "download-bucket"):
+            command.add_argument("--prefix", default="")
+        if name in ("list-objects", "list-objects-all"):
+            command.add_argument("--delimiter", default="")
+        if name in ("list-objects", "list-objects-all", "download-bucket"):
+            command.add_argument("--max-keys", type=int, default=1000)
+        if name in ("get-object", "head-object", "presign"):
+            command.add_argument("--key", required=True)
+        if name == "download-bucket":
+            command.add_argument("--output-dir", "-o")
+        if name == "get-object":
+            command.add_argument("--output", "-o")
+            command.add_argument("--stream", action="store_true")
+        if name == "presign":
+            command.add_argument("--expires", type=int, default=3600)
+    return root
+
+
+def run_scan(args) -> None:
 
     # Update module-level delay used by check_single_url / download
     this = sys.modules[__name__]
     this.DEFAULT_DELAY = args.delay
+    this.DEFAULT_TIMEOUT = args.timeout
     this.VERBOSE = args.verbose
     this.ACTIVE_UA = pick_user_agent(args)
     vprint(f"[*] User-Agent : {this.ACTIVE_UA}")
@@ -1121,7 +1812,7 @@ Examples:
     elif prov_arg == "russia":
         selected = ["yandex", "vk", "selectel", "sber"]
     elif prov_arg == "china":
-        selected = ["aliyun", "tencent", "huawei", "baidu"]
+        selected = ["aliyun", "tencent", "huawei", "baidu", "cmecloud"]
     else:
         selected = [p.strip().lower() for p in args.providers.split(",")]
         unknown = [p for p in selected if p not in PROVIDERS]
@@ -1130,6 +1821,18 @@ Examples:
             print(f"    Available: {', '.join(PROVIDERS.keys())}")
             print(f"    Groups:    all, russia, china")
             sys.exit(1)
+
+    if args.resolvers:
+        if not args.dns:
+            print("[!] --resolvers requires --dns")
+            sys.exit(1)
+        resolver_list = load_resolvers(args.resolvers)
+        configure_resolvers(resolver_list, args.timeout)
+        vprint(f"[*] Resolvers : {', '.join(resolver_list)}")
+
+    configs = {provider: config_from_args(args, provider, scoped=True) for provider in selected}
+    if args.threads <= 0:
+        raise CloudError("threads must be positive")
 
     if args.download_all and not args.download:
         print("[!] --download-all requires --download")
@@ -1215,7 +1918,7 @@ Examples:
     all_findings: List[Finding] = []
     csv_fieldnames = [
         "provider", "bucket", "url", "status", "is_listable",
-        "cert_files", "dns_resolved", "notes", "downloaded",
+        "cert_files", "dns_resolved", "notes", "downloaded", "access_mode", "publicly_listable",
     ]
 
     # Open report files up-front so each finding is flushed immediately
@@ -1279,7 +1982,7 @@ Examples:
                 while idx < len(work) and len(in_flight) < inflight_cap:
                     name = work[idx]
                     idx += 1
-                    fut = executor.submit(check_bucket, name, selected, args.dns)
+                    fut = executor.submit(check_bucket, name, selected, args.dns, configs)
                     in_flight[fut] = name
 
             submit_more()
@@ -1307,7 +2010,7 @@ Examples:
                             json_first = False
 
                             if finding.is_listable or VERBOSE:
-                                tag = "LISTABLE" if finding.is_listable else "HIT"
+                                tag = "AUTHENTICATED" if finding.access_mode == "authenticated" else "LISTABLE" if finding.is_listable else "HIT"
                                 print(f"\n[{tag}] {finding.provider.upper()} | {finding.bucket}", flush=True)
                                 print(f"      URL    : {finding.url}", flush=True)
                                 print(f"      Status : {finding.status}  |  {finding.notes}", flush=True)
@@ -1320,6 +2023,7 @@ Examples:
 
                             if (
                                 args.recursive
+                                and finding.access_mode == "anonymous"
                                 and finding.is_listable
                                 and discovered < args.max_new
                             ):
@@ -1346,6 +2050,7 @@ Examples:
             vprint("-" * 72)
             dl_root = Path(args.download_dir)
             session = requests.Session()
+            session.trust_env = False
             session.headers.update({"User-Agent": ACTIVE_UA})
             total_dl = 0
 
@@ -1356,6 +2061,8 @@ Examples:
             ]
 
             for finding in all_findings:
+                if finding.access_mode != "anonymous":
+                    continue
                 # Build candidate set from listing when available
                 candidates: List[str] = []
                 if finding.is_listable:
@@ -1447,6 +2154,193 @@ Examples:
     if args.recursive:
         vprint(f"[*] Names scanned (after expand / listing hop): {len(queued) if queued else len(buckets)}")
     vprint("=" * 72)
+
+
+def download_key_path(root, key):
+    parts = key.split("/")
+    if (not key or "\\" in key or "\x00" in key
+            or any(part in ("", ".", "..") or ":" in part for part in parts)):
+        raise CloudError("Object key cannot be represented as a safe local path")
+    return Path(root).joinpath(*parts)
+
+
+@contextmanager
+def open_download_file(path):
+    path = Path(os.path.abspath(path))
+    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+        directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        output = None
+        try:
+            for part in path.parts[1:-1]:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=directory)
+                except FileExistsError:
+                    pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=directory)
+                os.close(directory)
+                directory = child
+            descriptor = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=directory)
+            output = os.fdopen(descriptor, "wb")
+            try:
+                with output:
+                    yield output
+            except BaseException:
+                os.unlink(path.name, dir_fd=directory)
+                raise
+        finally:
+            os.close(directory)
+    else:
+        for parent in reversed(path.parents):
+            if parent.is_symlink():
+                raise CloudError("Refusing a symlink in the download destination")
+            parent.mkdir(exist_ok=True)
+        with path.open("xb") as output:
+            try:
+                yield output
+            except BaseException:
+                path.unlink()
+                raise
+
+
+def download_storage_object(client, bucket, key, destination=None, stream=False,
+                            allow_private_keys=False):
+    if is_private_key_file(key) and not allow_private_keys:
+        raise CloudError("Private-key objects are blocked; use --allow-private-keys only when authorized")
+    body, length = client.get_object(bucket, key)
+    try:
+        if length is not None and int(length) > MAX_DOWNLOAD_BYTES:
+            raise CloudError("Object exceeds the 25 MiB download limit")
+        reader = body.raw if isinstance(body, requests.Response) else body
+
+        def copy_to(output):
+            written = 0
+            while True:
+                try:
+                    chunk = reader.read(65536)
+                except Exception:
+                    raise CloudError("Object stream failed; partial local output was removed") from None
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_DOWNLOAD_BYTES:
+                    raise CloudError("Object exceeds the 25 MiB download limit")
+                output.write(chunk)
+            if not written:
+                raise CloudError("Empty object was not saved")
+            if length is not None and written != int(length):
+                raise CloudError("Object stream length did not match the response metadata")
+            return written
+
+        if stream:
+            return copy_to(sys.stdout.buffer)
+        with open_download_file(destination) as output:
+            return copy_to(output)
+    finally:
+        close = getattr(body, "close", None)
+        if callable(close):
+            close()
+
+
+def list_buckets_all_regions(config):
+    """Default for list-buckets without --region/--endpoint: try every known region."""
+    buckets, failures, last_error = {}, 0, None
+    regions = ALL_REGIONS[config.provider]
+    for region in regions:
+        try:
+            with CloudClient(replace(config, region=region)) as client:
+                for item in client.list_buckets():
+                    buckets.setdefault(item.get("name"), item)
+        except CloudError as exc:
+            failures += 1
+            last_error = exc
+            if exc.status in ("401", "403"):
+                break  # credentials are rejected; other regions will not differ
+    if not buckets and last_error is not None and failures:
+        raise last_error
+    if failures:
+        print(f"[*] {failures} of {len(regions)} region(s) failed; use --region to target one",
+              file=sys.stderr)
+    return list(buckets.values())
+
+
+def run_storage(args):
+    if not getattr(args, "provider", None):
+        raise CloudError("Storage commands require --provider")
+    config = config_from_args(args, args.provider)
+    bucket = getattr(args, "bucket", None)
+    if args.command != "list-buckets" and not bucket:
+        raise CloudError("This command requires --bucket")
+    if args.command == "list-buckets" and not config.region and not config.endpoint:
+        print(json.dumps(list_buckets_all_regions(config), indent=2, ensure_ascii=False))
+        return
+    with CloudClient(config) as client:
+        if args.command == "list-buckets":
+            result = client.list_buckets()
+        elif args.command == "list-objects":
+            result = client.list_objects(bucket, args.key, args.marker, args.max_keys, args.delimiter)
+        elif args.command == "list-objects-all":
+            result = {"objects": [], "common_prefixes": []}
+            for listing in client.iter_pages(bucket, args.prefix, args.max_keys, args.delimiter):
+                result["objects"].extend(listing["objects"])
+                result["common_prefixes"].extend(listing["common_prefixes"])
+            result["key_count"] = len(result["objects"])
+            result["is_truncated"] = False
+        elif args.command == "head-object":
+            result = client.head_object(bucket, args.key)
+        elif args.command == "presign":
+            print(client.presign(bucket, args.key, args.expires))
+            return
+        elif args.command == "get-object":
+            destination = args.output or download_key_path(Path.cwd(), args.key)
+            written = download_storage_object(client, bucket, args.key, destination,
+                                              args.stream, getattr(args, "allow_private_keys", False))
+            if args.stream:
+                return
+            result = {"downloaded": str(destination), "bytes": written}
+        else:
+            root = Path(args.output_dir or bucket)
+            result = {"downloaded": [], "skipped": 0}
+            for listing in client.iter_pages(bucket, args.prefix, args.max_keys):
+                for item in listing["objects"]:
+                    key = item["key"]
+                    if is_private_key_file(key) and not getattr(args, "allow_private_keys", False):
+                        result["skipped"] += 1
+                        continue
+                    if item.get("size", 0) > MAX_DOWNLOAD_BYTES:
+                        result["skipped"] += 1
+                        continue
+                    destination = download_key_path(root, key)
+                    download_storage_object(client, bucket, key, destination,
+                                            allow_private_keys=getattr(args, "allow_private_keys", False))
+                    result["downloaded"].append(str(destination))
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if any(value for name, value in vars(args).items() if name.endswith("access_key_secret") or name.endswith("session_token")):
+        print("[!] Command-line secrets may appear in shell history and process lists; prefer environment variables", file=sys.stderr)
+    for name, default in (("delay", 0.12), ("timeout", 30), ("path_style", False),
+                          ("allow_private_keys", False)):
+        if not hasattr(args, name):
+            setattr(args, name, default)
+    if args.command == "scan" and any(hasattr(args, name) for name in (
+            "provider", "access_key_id", "access_key_secret", "session_token", "endpoint", "region", "bucket")):
+        parser.error("scan uses --providers and provider-specific options, such as --cmecloud-access-key-id")
+    try:
+        if args.command == "scan":
+            run_scan(args)
+        else:
+            run_storage(args)
+    except CloudError as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (OSError, ValueError, requests.RequestException):
+        print("[!] Local I/O or transport failure; check destination, endpoint and permissions", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
